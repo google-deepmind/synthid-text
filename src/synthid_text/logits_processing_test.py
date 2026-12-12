@@ -607,6 +607,53 @@ class LogitsProcessorCallTest(parameterized.TestCase):
         rtol=1e-5,
     )
 
+  def test_update_scores_clamps_g_mass_above_one(self):
+    # In float32, softmax([0.0, -3.493, -40.0]) gives tokens 0 and 1 a sum
+    # slightly above 1.0 while token 2 remains strictly positive. Without
+    # clamping g_mass to 1.0, 1 - g_mass is negative and flips token 2 back to
+    # a spurious positive probability on a second g_mass > 1.0 layer (or after
+    # squaring for num_leaves=3).
+    device = torch_testing.torch_device()
+    scores = torch.tensor(
+        [[0.0, -3.493, -40.0]], dtype=torch.float32, device=device
+    )
+    probs = torch.softmax(scores, dim=1)
+    self.assertGreater(float(probs[0, :2].sum()), 1.0)
+    self.assertGreater(float(probs[0, 2]), 0.0)
+    zero_log_prob = float(torch.tensor(-1e12, dtype=torch.float32))
+
+    with self.subTest('update_scores'):
+      # Layer 0 and layer 2 both have g_mass > 1.0 when unclamped.
+      g_values = torch.tensor(
+          [[[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [0.0, 0.0, 0.0]]],
+          dtype=torch.float32,
+          device=device,
+      )
+      updated = logits_processing.update_scores(scores, g_values)
+      self.assertEqual(float(updated[0, 2]), zero_log_prob)
+
+    with self.subTest('update_scores_distortionary_num_leaves_2'):
+      g_values = torch.tensor(
+          [[[1.0, 1.0], [1.0, 1.0], [0.0, 0.0]]],
+          dtype=torch.float32,
+          device=device,
+      )
+      updated = logits_processing.update_scores_distortionary(
+          scores, g_values, num_leaves=2
+      )
+      self.assertEqual(float(updated[0, 2]), zero_log_prob)
+
+    with self.subTest('update_scores_distortionary_num_leaves_3'):
+      g_values = torch.tensor(
+          [[[1.0], [1.0], [0.0]]],
+          dtype=torch.float32,
+          device=device,
+      )
+      updated = logits_processing.update_scores_distortionary(
+          scores, g_values, num_leaves=3
+      )
+      self.assertEqual(float(updated[0, 2]), zero_log_prob)
+
   @parameterized.parameters(float('nan'), float('inf'))
   def test_call_rejects_nan_and_pos_inf(self, bad_value):
     device = torch_testing.torch_device()

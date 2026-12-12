@@ -439,7 +439,7 @@ class DualKeySpeculativeEngine:
         )
         assert draft_processor.state is not None
         draft_states.append(draft_processor.state.clone())
-        draft_top_k_probs.append(q_log_probs[0].exp())
+        draft_top_k_probs.append(torch.softmax(q_log_probs[0], dim=-1))
         draft_top_k_tokens.append(q_tokens[0])
         draft_seq = torch.cat([draft_seq, next_tok_tensor], dim=1)
         if int(next_tok_tensor.item()) in eos_ids:
@@ -461,7 +461,9 @@ class DualKeySpeculativeEngine:
       p_log_probs, p_tokens = self._top_k_log_probs(
           target_out.logits[:, -(actual_draft_len + 1) :, :]
       )
-      target_top_k_probs = p_log_probs[0, :actual_draft_len].exp()
+      target_top_k_probs = torch.softmax(
+          p_log_probs[0, :actual_draft_len], dim=-1
+      )
       target_top_k_tokens = p_tokens[0, :actual_draft_len]
 
       # Step 3: Rejection sampling of the draft tokens.
@@ -491,15 +493,20 @@ class DualKeySpeculativeEngine:
 
         # The residual max(0, p_j - q_j) is zero outside p_tokens_j. If
         # floating-point rounding makes p_x < q_x while max(0, p_j - q_j) == 0
-        # everywhere, p_j and q_j are numerically tied and x_j is accepted.
+        # everywhere and x_j is in target support (p_x > 0), p_j and q_j are
+        # numerically tied and x_j is accepted.
         residual: torch.Tensor | None = None
         res_sum = 0.0
-        accepted = u_draws[j] <= min(1.0, p_x / q_x)
+        # Use strict < because torch.rand draws from [0, 1), and check
+        # p_x >= q_x before dividing in case q_x underflowed to 0.0.
+        accepted = p_x > 0.0 and u_draws[j] < (
+            1.0 if p_x >= q_x else p_x / q_x
+        )
         if not accepted:
           q_at_p = _lookup_probs(q_probs_j, q_tokens_j, p_tokens_j)
           residual = torch.clamp(p_probs_j - q_at_p, min=0.0)
           res_sum = float(residual.sum())
-          if res_sum <= 0.0:
+          if p_x > 0.0 and res_sum <= 0.0:
             accepted = True
 
         if accepted:
@@ -521,12 +528,18 @@ class DualKeySpeculativeEngine:
           draft_processor.state = draft_states[j]
           # Sample the replacement token from the normalized residual
           # distribution watermarked with key_target, and advance
-          # draft_processor over the same prefix so both states match.
+          # draft_processor over the same prefix so both states match. If
+          # float32 rounding makes residual vanish while x_j has zero target
+          # probability, fall back to the target top-k distribution.
+          if res_sum > 0.0:
+            replacement_log_probs = torch.log(residual / res_sum).unsqueeze(0)
+          else:
+            replacement_log_probs = p_log_probs[:, j, :]
           replacement_tok = int(
               _watermark_and_sample(
                   target_processor,
                   prefix_ids,
-                  torch.log(residual / res_sum).unsqueeze(0),
+                  replacement_log_probs,
                   p_tokens_j.unsqueeze(0),
                   generator,
               ).item()

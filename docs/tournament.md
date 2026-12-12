@@ -251,7 +251,7 @@ def step(prompt, tokens):
     p[i] = get_top_k(model(prompt, tokens[:i - draft_len]), top_k)
     u = np.random.uniform(0, 1)
     # acceptance and residual use the unwatermarked p and q (not p_wm, q_wm)
-    if u > min(1, p[i][token] / q[i][token]): # reject
+    if u >= min(1, p[i][token] / q[i][token]): # reject
       del tokens[i - draft_len:]
       # r has the same toks as p[i] with zero mass where p[i] <= q[i]; its total mass
       # is positive whenever rejection is possible (i.e. p[i] != q[i])

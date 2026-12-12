@@ -74,6 +74,27 @@ class _UncachedLogitsChecker(torch.nn.Module):
     return out
 
 
+class _FixedLogitsModel(torch.nn.Module):
+  """Wraps a causal LM to return fixed logits while updating its KV cache."""
+
+  def __init__(
+      self, model: transformers.PreTrainedModel, logits: torch.Tensor
+  ):
+    super().__init__()
+    self.model = model
+    self.config = model.config
+    self._logits = logits
+
+  def forward(self, input_ids, past_key_values, use_cache):
+    out = self.model(
+        input_ids, past_key_values=past_key_values, use_cache=use_cache
+    )
+    out.logits = self._logits.expand(
+        input_ids.shape[0], input_ids.shape[1], -1
+    )
+    return out
+
+
 class SpeculativeEngineTest(absltest.TestCase):
 
   def setUp(self):
@@ -437,7 +458,7 @@ class SpeculativeEngineTest(absltest.TestCase):
         target_f64, target_f64, config
     )
     prompt_ids = torch.tensor([[10, 11, 12, 13, 14]], device=self.device)
-    # Force u_draws > 1.0 so `u_draws[j] <= min(1.0, p_x / q_x)` is False while
+    # Force u_draws > 1.0 so `u_draws[j] < min(1.0, p_x / q_x)` is False while
     # `residual = max(0, p - q)` is identically zero (`res_sum == 0.0`).
     with absltest.mock.patch.object(
         torch,
@@ -452,6 +473,209 @@ class SpeculativeEngineTest(absltest.TestCase):
     self.assertNotIn(
         "target_residual", {origin for origin, _ in output.token_origins}
     )
+
+  def test_zero_uniform_draw_rejects_out_of_support_draft_token(self):
+    # torch.rand draws from [0, 1); when u == 0.0 and a draft token lies
+    # outside the target top-k (p_x == 0.0), it must still be rejected.
+    draft_logits = torch.full((self.vocab_size,), -100.0, device=self.device)
+    draft_logits[0] = 10.0
+    draft_logits[1] = 0.0
+    target_logits = torch.full((self.vocab_size,), -100.0, device=self.device)
+    target_logits[2] = 10.0
+    target_logits[3] = 0.0
+    draft: Any = _FixedLogitsModel(self.draft_model, draft_logits)
+    target: Any = _FixedLogitsModel(self.target_model, target_logits)
+    engine = speculative_engine.DualKeySpeculativeEngine(
+        target, draft, _make_config(ngram_len=4, top_k=2, draft_len=1)
+    )
+    prompt_ids = torch.tensor([[10, 11, 12, 13, 14]], device=self.device)
+    with absltest.mock.patch.object(
+        torch,
+        "rand",
+        side_effect=lambda n, **kwargs: torch.zeros(
+            n, device=kwargs.get("device")
+        ),
+    ):
+      output = engine.generate(prompt_ids, max_new_tokens=1)
+    self.assertEqual(output.num_accepted_tokens, 0)
+    self.assertLen(output.token_origins, 1)
+    origin, token_id = output.token_origins[0]
+    self.assertEqual(origin, "target_residual")
+    self.assertIn(token_id, {2, 3})
+
+  def test_underflowed_zero_draft_prob_does_not_divide_by_zero(self):
+    # Defense-in-depth: even with shifted softmax, an extreme logit gap such as
+    # [0.0, -0.7, -110.0] underflows token 2 to q_x == 0.0 in float32. Ensure
+    # the acceptance check handles q_x == 0.0 without ZeroDivisionError.
+    draft_logits = torch.full((self.vocab_size,), -300.0, device=self.device)
+    draft_logits[0] = 0.0
+    draft_logits[1] = -0.7
+    draft_logits[2] = -110.0
+    q_log_probs, q_tokens = speculative_engine._top_k_log_probs(
+        draft_logits.unsqueeze(0), top_k=3, temperature=1.0
+    )
+    self.assertEqual(q_tokens[0].tolist(), [0, 1, 2])
+    self.assertEqual(float(torch.softmax(q_log_probs, dim=-1)[0, 2]), 0.0)
+
+    prompt_ids = torch.tensor([[10, 11, 12, 13, 14]], device=self.device)
+    config = _make_config(ngram_len=4, top_k=3, draft_len=1)
+    draft: Any = _FixedLogitsModel(self.draft_model, draft_logits)
+    real_multinomial = torch.multinomial
+
+    def pick_underflowed_on_first_call():
+      calls = 0
+
+      def _side_effect(probs, num_samples=1, generator=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+          return torch.tensor([[2]], dtype=torch.int64, device=probs.device)
+        return real_multinomial(
+            probs, num_samples=num_samples, generator=generator
+        )
+
+      return _side_effect
+
+    with self.subTest("positive_target_prob_accepts"):
+      target_logits = torch.full((self.vocab_size,), -300.0, device=self.device)
+      target_logits[2] = 10.0
+      target_logits[3] = 0.0
+      target_logits[4] = -1.0
+      target: Any = _FixedLogitsModel(self.target_model, target_logits)
+      engine = speculative_engine.DualKeySpeculativeEngine(
+          target, draft, config
+      )
+      with absltest.mock.patch.object(
+          torch, "multinomial", side_effect=pick_underflowed_on_first_call()
+      ):
+        output = engine.generate(prompt_ids, max_new_tokens=1)
+      self.assertEqual(output.num_accepted_tokens, 1)
+      self.assertEqual(output.token_origins, [("draft", 2)])
+
+    with self.subTest("zero_target_prob_rejects"):
+      target_logits = torch.full((self.vocab_size,), -300.0, device=self.device)
+      target_logits[3] = 10.0
+      target_logits[4] = 0.0
+      target_logits[5] = -1.0
+      target: Any = _FixedLogitsModel(self.target_model, target_logits)
+      engine = speculative_engine.DualKeySpeculativeEngine(
+          target, draft, config
+      )
+      with (
+          absltest.mock.patch.object(
+              torch, "multinomial", side_effect=pick_underflowed_on_first_call()
+          ),
+          absltest.mock.patch.object(
+              torch,
+              "rand",
+              side_effect=lambda n, **kwargs: torch.zeros(
+                  n, device=kwargs.get("device")
+              ),
+          ),
+      ):
+        output = engine.generate(prompt_ids, max_new_tokens=1)
+      self.assertEqual(output.num_accepted_tokens, 0)
+      self.assertLen(output.token_origins, 1)
+      origin, token_id = output.token_origins[0]
+      self.assertEqual(origin, "target_residual")
+      self.assertIn(token_id, {3, 4, 5})
+
+  def test_shifted_softmax_aligns_acceptance_with_sampling(self):
+    # For [0.0, -0.7, -103.75], unshifted log_softmax(...).exp() underflows
+    # token 2 to 0.0 while shifted softmax keeps it positive. Using shifted
+    # softmax for acceptance probabilities keeps identical draft/target models
+    # accepting token 2 instead of treating p_x as 0.0.
+    logits = torch.full((self.vocab_size,), -300.0, device=self.device)
+    logits[0] = 0.0
+    logits[1] = -0.7
+    logits[2] = -103.75
+    log_probs, tokens = speculative_engine._top_k_log_probs(
+        logits.unsqueeze(0), top_k=3, temperature=1.0
+    )
+    self.assertEqual(tokens[0].tolist(), [0, 1, 2])
+    self.assertEqual(float(log_probs[0, 2].exp()), 0.0)
+    self.assertGreater(float(torch.softmax(log_probs, dim=-1)[0, 2]), 0.0)
+
+    draft: Any = _FixedLogitsModel(self.draft_model, logits)
+    target: Any = _FixedLogitsModel(self.target_model, logits)
+    engine = speculative_engine.DualKeySpeculativeEngine(
+        target, draft, _make_config(ngram_len=4, top_k=3, draft_len=1)
+    )
+    prompt_ids = torch.tensor([[10, 11, 12, 13, 14]], device=self.device)
+    real_multinomial = torch.multinomial
+    calls = 0
+
+    def pick_subnormal_on_first_call(probs, num_samples=1, generator=None):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        return torch.tensor([[2]], dtype=torch.int64, device=probs.device)
+      return real_multinomial(
+          probs, num_samples=num_samples, generator=generator
+      )
+
+    with absltest.mock.patch.object(
+        torch, "multinomial", side_effect=pick_subnormal_on_first_call
+    ):
+      output = engine.generate(prompt_ids, max_new_tokens=1)
+    self.assertEqual(output.num_accepted_tokens, 1)
+    self.assertEqual(output.token_origins, [("draft", 2)])
+
+  def test_zero_residual_fallback_rejects_out_of_support_draft_token(self):
+    # When float32 rounding makes p_probs and q_at_p identical on their shared
+    # support while the target's unshared top-k entry underflows to 0.0,
+    # residual = clamp(p - q, 0) sums to 0.0. An out-of-support draft token
+    # (p_x == 0.0) must still be rejected and resampled from p_log_probs.
+    draft_logits = torch.full((self.vocab_size,), -300.0, device=self.device)
+    draft_logits[0] = 0.0
+    draft_logits[1] = -0.7
+    draft_logits[2] = -18.0
+    target_logits = torch.full((self.vocab_size,), -300.0, device=self.device)
+    target_logits[0] = 0.0
+    target_logits[1] = -0.7
+    target_logits[3] = -110.0
+
+    q_log_probs, q_tokens = speculative_engine._top_k_log_probs(
+        draft_logits.unsqueeze(0), top_k=3, temperature=1.0
+    )
+    p_log_probs, p_tokens = speculative_engine._top_k_log_probs(
+        target_logits.unsqueeze(0), top_k=3, temperature=1.0
+    )
+    q_probs = torch.softmax(q_log_probs[0], dim=-1)
+    p_probs = torch.softmax(p_log_probs[0], dim=-1)
+    q_at_p = speculative_engine._lookup_probs(q_probs, q_tokens[0], p_tokens[0])
+    self.assertEqual(q_tokens[0].tolist(), [0, 1, 2])
+    self.assertEqual(p_tokens[0].tolist(), [0, 1, 3])
+    self.assertGreater(float(q_probs[2]), 0.0)
+    self.assertEqual(float(torch.clamp(p_probs - q_at_p, min=0.0).sum()), 0.0)
+
+    draft: Any = _FixedLogitsModel(self.draft_model, draft_logits)
+    target: Any = _FixedLogitsModel(self.target_model, target_logits)
+    engine = speculative_engine.DualKeySpeculativeEngine(
+        target, draft, _make_config(ngram_len=4, top_k=3, draft_len=1)
+    )
+    prompt_ids = torch.tensor([[10, 11, 12, 13, 14]], device=self.device)
+    real_multinomial = torch.multinomial
+    calls = 0
+
+    def pick_out_of_support_on_first_call(probs, num_samples=1, generator=None):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        return torch.tensor([[2]], dtype=torch.int64, device=probs.device)
+      return real_multinomial(
+          probs, num_samples=num_samples, generator=generator
+      )
+
+    with absltest.mock.patch.object(
+        torch, "multinomial", side_effect=pick_out_of_support_on_first_call
+    ):
+      output = engine.generate(prompt_ids, max_new_tokens=1)
+    self.assertEqual(output.num_accepted_tokens, 0)
+    self.assertLen(output.token_origins, 1)
+    origin, token_id = output.token_origins[0]
+    self.assertEqual(origin, "target_residual")
+    self.assertIn(token_id, {0, 1})
 
   def test_accepted_draft_eos_stops_generation(self):
     # With identical draft and target models every draft token is accepted, so

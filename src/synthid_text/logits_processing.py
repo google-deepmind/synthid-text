@@ -48,6 +48,8 @@ def update_scores(
   for i in range(depth):
     g_values_at_depth = g_values[:, :, i]
     g_mass_at_depth = (g_values_at_depth * probs).sum(axis=1, keepdims=True)
+    # Rounding can push g_mass slightly above 1, making 1 - g_mass negative.
+    g_mass_at_depth = torch.clamp(g_mass_at_depth, max=1.0)
     probs = probs * (1 + g_values_at_depth - g_mass_at_depth)
 
   log_probs = torch.log(probs)
@@ -79,12 +81,13 @@ def update_scores_distortionary(
   for i in range(depth):
     g_values_at_depth = g_values[:, :, i]
     g_mass_at_depth = (g_values_at_depth * probs).sum(axis=1, keepdims=True)
-    coeff_not_in_g = (1 - g_mass_at_depth)**(num_leaves - 1)
     # (1 - (1 - G)**N) / G, computed without cancellation for small G. Rounding
-    # can push G slightly above 1, where log1p(-G) is NaN, so G is clamped to
-    # 1, where the coefficient is exactly 1. For G == 0 this is NaN, but it is
-    # only selected for tokens with g == 1 and probs > 0, which imply G > 0.
+    # can push G slightly above 1, where 1 - G is negative and log1p(-G) is
+    # NaN, so G is clamped to 1 before computing both coefficients. For G == 0
+    # coeff_in_g is NaN, but it is only selected for tokens with g == 1 and
+    # probs > 0, which imply G > 0.
     g_mass_clamped = torch.clamp(g_mass_at_depth, max=1.0)
+    coeff_not_in_g = (1 - g_mass_clamped) ** (num_leaves - 1)
     coeff_in_g = (
         -torch.expm1(num_leaves * torch.log1p(-g_mass_clamped)) / g_mass_clamped
     )
