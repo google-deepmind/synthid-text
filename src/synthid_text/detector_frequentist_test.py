@@ -129,6 +129,19 @@ class FrequentistDetectorTest(absltest.TestCase):
     too_short = torch.tensor([[5, 6, 7], [8, 9, 10]], device=device)
     np.testing.assert_array_equal(detector.p_value(too_short), [1.0, 1.0])
 
+  def test_p_value_rejects_invalid_token_ids(self):
+    detector, _ = _make_detector()
+    device = torch_testing.torch_device()
+    invalid_inputs = [
+        torch.arange(40, dtype=torch.float32)[None],
+        -torch.arange(1, 41)[None],
+        torch.tensor([[2**32]], dtype=torch.int64),
+        torch.tensor([[True, False]], dtype=torch.bool),
+    ]
+    for outputs in invalid_inputs:
+      with self.assertRaises(ValueError):
+        detector.p_value(outputs.to(device))
+
 
 def _make_dual_key_detector(
     depth: int = 30,
@@ -241,6 +254,19 @@ class DualKeyFrequentistDetectorTest(absltest.TestCase):
     np.testing.assert_array_equal(detector.p_value(all_eos), [1.0, 1.0])
     too_short = torch.tensor([[5, 6, 7], [8, 9, 10]], device=device)
     np.testing.assert_array_equal(detector.p_value(too_short), [1.0, 1.0])
+
+  def test_p_value_rejects_invalid_token_ids(self):
+    detector = _make_dual_key_detector()
+    device = torch_testing.torch_device()
+    invalid_inputs = [
+        torch.arange(40, dtype=torch.float32)[None],
+        -torch.arange(1, 41)[None],
+        torch.tensor([[2**32]], dtype=torch.int64),
+        torch.tensor([[True, False]], dtype=torch.bool),
+    ]
+    for outputs in invalid_inputs:
+      with self.assertRaises(ValueError):
+        detector.p_value(outputs.to(device))
 
 
 if __name__ == '__main__':
