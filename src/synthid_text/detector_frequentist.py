@@ -25,6 +25,22 @@ import torch
 from synthid_text import logits_processing
 
 
+def _validate_outputs(outputs: torch.Tensor) -> None:
+  """Raises ValueError if outputs are not valid uint32 token IDs."""
+  if (
+      outputs.is_floating_point()
+      or outputs.is_complex()
+      or outputs.dtype == torch.bool
+  ):
+    raise ValueError(
+        f"outputs must have an integer dtype, got {outputs.dtype}."
+    )
+  if torch.any(outputs < 0):
+    raise ValueError("outputs must not contain negative token IDs.")
+  if torch.any(outputs > 0xFFFFFFFF):
+    raise ValueError("outputs must contain token IDs in the uint32 range.")
+
+
 class FrequentistDetector:
   """Watermark detector based on the count of g-values equal to 1.
 
@@ -69,7 +85,11 @@ class FrequentistDetector:
 
     Returns:
       p-values (batch_size,).
+
+    Raises:
+      ValueError: If outputs are not integer token IDs in the uint32 range.
     """
+    _validate_outputs(outputs)
     g_values, mask = self.logits_processor.compute_g_values_and_mask(
         input_ids=outputs,
         eos_token_id=self.eos_token_id,
@@ -178,7 +198,11 @@ class DualKeyFrequentistDetector:
 
     Returns:
       p-values of shape (batch_size,).
+
+    Raises:
+      ValueError: If outputs are not integer token IDs in the uint32 range.
     """
+    _validate_outputs(outputs)
     g_draft, mask_draft = self.draft_processor.compute_g_values_and_mask(
         input_ids=outputs, eos_token_id=self.eos_token_id
     )
